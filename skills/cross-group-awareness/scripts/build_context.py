@@ -4,12 +4,38 @@ import json, os, re, sys
 from datetime import datetime, timezone, timedelta
 from collections import defaultdict
 
+# Try to load group names from Postgres audit log
+def load_group_names():
+    names = {}
+    try:
+        import subprocess
+        psql = "/opt/homebrew/Cellar/postgresql@18/18.2/bin/psql"
+        result = subprocess.run(
+            [psql, "postgresql://postgres@localhost:15432/openclaw_audit",
+             "-t", "-c",
+             "SELECT chat_id, chat_name FROM messages WHERE chat_type='group' AND chat_name IS NOT NULL GROUP BY chat_id, chat_name;"],
+            capture_output=True, text=True, timeout=5
+        )
+        for line in result.stdout.strip().splitlines():
+            parts = line.strip().split("|")
+            if len(parts) == 2:
+                jid = parts[0].strip()
+                name = parts[1].strip()
+                if jid and name and name != "unknown":
+                    names[jid] = name
+    except Exception:
+        pass
+    return names
+
 output_path = os.environ.get("OUTPUT", os.path.expanduser("~/.openclaw/workspace/groups-context.md"))
 session_store_path = os.environ.get("SESSION_STORE", os.path.expanduser("~/.openclaw/agents/main/sessions/sessions.json"))
 log_files_str = os.environ.get("LOG_FILES", "")
 log_files = log_files_str.strip().split() if log_files_str.strip() else []
 
 israel_tz = timezone(timedelta(hours=2))
+
+# Load group names from DB
+group_names = load_group_names()
 
 # Load session store
 session_keys = {}
@@ -99,9 +125,10 @@ with open(output_path, "w") as out:
 
             sess = session_keys.get(jid, {})
             session_key = sess.get("key", f"agent:main:whatsapp:group:{jid}")
+            group_name = group_names.get(jid, jid)
 
-            out.write(f"## Group: {jid}\n")
-            out.write(f"Session key: `{session_key}`\n")
+            out.write(f"## {group_name}\n")
+            out.write(f"JID: `{jid}` | Session: `{session_key}`\n")
             out.write(f"Total messages: {len(unique_msgs)}\n\n")
 
             recent = unique_msgs[-10:]
@@ -141,9 +168,17 @@ with open(output_path, "w") as out:
                 try:
                     ts = datetime.fromisoformat(m["ts"].replace("Z", "+00:00"))
                     ts_local = ts.astimezone(israel_tz)
-                    time_str = ts_local.strftime("%H:%M")
+                    delta = now - ts_local
+                    if delta.total_seconds() < 3600:
+                        time_str = f"{int(delta.total_seconds() // 60)}m ago"
+                    elif ts_local.date() == now.date():
+                        time_str = f"today {ts_local.strftime('%H:%M')}"
+                    elif ts_local.date() == (now - timedelta(days=1)).date():
+                        time_str = f"yesterday {ts_local.strftime('%H:%M')}"
+                    else:
+                        time_str = ts_local.strftime("%b %d %H:%M")
                 except Exception:
-                    time_str = "??:??"
+                    time_str = "?"
 
                 out.write(f"[{time_str}] {cleaned}\n".encode('utf-8', errors='replace').decode('utf-8'))
             out.write("```\n\n")
